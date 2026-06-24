@@ -1,49 +1,54 @@
 #!/usr/bin/env python3
 # simple pandad wrapper that updates the panda first
 import os
+import usb1
+import time
 import signal
 import subprocess
 
-from panda import Panda, PandaDFU
+from panda import Panda, PandaDFU, PandaProtocolMismatch, McuType, FW_PATH
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.common.hardware import HARDWARE
 from openpilot.common.swaglog import cloudlog
 
 
-def panda_ready() -> bool:
-  """Is the panda up and running the firmware we ship?"""
-  try:
-    # a healthy panda answers on SPI within ~200ms of reset
-    if not Panda.wait_for_panda(None, timeout=1):
-      cloudlog.warning("no panda found")
-      return False
-    with Panda(cli=False) as p:
-      if p.bootstub:
-        cloudlog.warning(f"panda stuck in bootstub, version {p.get_version()}")
-        return False
-      if not p.up_to_date():
-        cloudlog.warning(f"panda firmware out of date, version {p.get_version()}")
-        return False
-      return True
-  except Exception:
-    # e.g. SPI protocol mismatch with old firmware
-    cloudlog.exception("pandad.panda_check_failed")
-    return False
+def get_expected_signature() -> bytes:
+  fn = os.path.join(FW_PATH, McuType.H7.config.app_fn)
+  return Panda.get_signature_from_firmware(fn)
 
+def flash_panda(panda_serial: str):
+  panda = Panda(panda_serial)
+  fw_signature = get_expected_signature()
+  internal_panda = panda.is_internal()
 
-def flash_panda() -> None:
-  """Reflash bootstub + app from the ST bootloader. Works from any state the panda can be in."""
-  cloudlog.warning("flashing panda")
-  HARDWARE.recover_internal_panda()
-  assert Panda.wait_for_dfu(None, timeout=5), "panda didn't enter DFU"
-  with PandaDFU(None) as dfu:
-    dfu.recover()
+  panda_version = "bootstub" if panda.bootstub else panda.get_version()
+  panda_signature = b"" if panda.bootstub else panda.get_signature()
+  cloudlog.warning(f"Panda {panda_serial} connected, version: {panda_version}, signature {panda_signature.hex()[:16]}, expected {fw_signature.hex()[:16]}")
 
-  assert Panda.wait_for_panda(None, timeout=5), "panda didn't boot into bootstub"
-  with Panda(cli=False) as p:
-    p.flash()
-  cloudlog.warning("done flashing panda")
+  if panda.bootstub or panda_signature != fw_signature:
+    cloudlog.info("Panda firmware out of date, update required")
+    panda.flash()
+    cloudlog.info("Done flashing")
+
+  if panda.bootstub:
+    bootstub_version = panda.get_version()
+    cloudlog.info(f"Flashed firmware not booting, flashing development bootloader. {bootstub_version=}, {internal_panda=}")
+    if internal_panda:
+      HARDWARE.recover_internal_panda()
+    panda.recover(reset=(not internal_panda))
+    cloudlog.info("Done flashing bootstub")
+
+  if panda.bootstub:
+    cloudlog.info("Panda still not booting, exiting")
+    raise AssertionError
+
+  panda_signature = panda.get_signature()
+  if panda_signature != fw_signature:
+    cloudlog.info("Version mismatch after flashing, exiting")
+    raise AssertionError
+
+  panda.close()
 
 
 def main() -> None:
@@ -74,17 +79,54 @@ def main() -> None:
   while not do_exit:
     try:
       cloudlog.event("pandad.flash_and_connect", count=count)
+      if (count % 2) == 0:
+        HARDWARE.reset_internal_panda()
+      else:
+        HARDWARE.recover_internal_panda()
       count += 1
 
-      HARDWARE.reset_internal_panda()
-      if not panda_ready():
-        flash_panda()
-        assert panda_ready(), "panda not ready after flashing"
+      # Flash all Pandas in DFU mode
+      for serial in PandaDFU.list():
+        cloudlog.info(f"Panda in DFU mode found, flashing recovery {serial}")
+        PandaDFU(serial).recover()
+        time.sleep(1)
 
-      # run real pandad
-      os.environ['MANAGER_DAEMON'] = 'pandad'
-      process = subprocess.Popen(["./pandad"], cwd=os.path.join(BASEDIR, "openpilot/selfdrive/pandad"))
-      process.wait()
+      panda_serials = Panda.list()
+      if len(panda_serials):
+        cloudlog.info(f"{len(panda_serials)} panda(s) found, connecting - {panda_serials}")
+
+        # multipanda: flash the internal panda and any external pandas
+        for serial in panda_serials:
+          flash_panda(serial)
+
+        # gather hardware info to order the pandas
+        panda_info = {}
+        for serial in panda_serials:
+          with Panda(serial) as p:
+            panda_info[serial] = (p.is_internal(), p.get_type())
+
+        # Ensure internal panda is present if expected
+        if HARDWARE.has_internal_panda() and not any(internal for internal, _ in panda_info.values()):
+          cloudlog.error("Internal panda is missing, trying again")
+          continue
+
+        # sort pandas to have a deterministic order; the C++ pandad assigns each
+        # panda a CAN bus offset based on argument order:
+        # * the internal one is always first
+        # * then by hardware type
+        # * as a last resort, by serial number
+        panda_serials = sorted(panda_serials, key=lambda s: (not panda_info[s][0], panda_info[s][1], s))
+
+        # run real pandad with all connected serials as arguments
+        os.environ['MANAGER_DAEMON'] = 'pandad'
+        process = subprocess.Popen(["./pandad", *panda_serials], cwd=os.path.join(BASEDIR, "openpilot/selfdrive/pandad"))
+        process.wait()
+    # TODO: wrap all panda exceptions in a base panda exception
+    except (usb1.USBErrorNoDevice, usb1.USBErrorPipe):
+      # a panda was disconnected while setting everything up. let's try again
+      cloudlog.exception("Panda USB exception while setting up")
+    except PandaProtocolMismatch:
+      cloudlog.exception("pandad.protocol_mismatch")
     except Exception:
       cloudlog.exception("pandad.uncaught_exception")
 
