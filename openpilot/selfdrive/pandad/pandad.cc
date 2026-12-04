@@ -120,7 +120,7 @@ void can_recv(std::vector<Panda *> &pandas, PubMaster *pm) {
 
     MessageBuilder msg;
     auto evt = msg.initEvent();
-    evt.setValid(valid);
+    evt.setValid(comms_healthy);
     auto canData = evt.initCan(raw_can_data.size());
     for (size_t i = 0; i < raw_can_data.size(); ++i) {
       canData[i].setAddress(raw_can_data[i].address);
