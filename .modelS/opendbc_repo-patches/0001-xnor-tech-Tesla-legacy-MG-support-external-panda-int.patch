@@ -1,7 +1,7 @@
-From e17c98a7a6528f2657e5769a94dea1005f40bede Mon Sep 17 00:00:00 2001
+From a768be3e4739c841e4fe49ca5e45fd0b01bd8e5d Mon Sep 17 00:00:00 2001
 From: lukasloetkolben <61192133+lukasloetkolben@users.noreply.github.com>
 Date: Sat, 11 Apr 2026 11:43:54 +0200
-Subject: [PATCH 1/3] xnor-tech: Tesla legacy & MG support, external panda
+Subject: [PATCH] xnor-tech: Tesla legacy & MG support, external panda
  integration
 
 - Add MG car support (carcontroller, carstate, fingerprints, safety mode)
@@ -13,36 +13,27 @@ Subject: [PATCH 1/3] xnor-tech: Tesla legacy & MG support, external panda
 ---
  opendbc/car/__init__.py                       |   2 +-
  opendbc/car/car.capnp                         |   1 +
- opendbc/car/docs_definitions.py               |   5 +
- opendbc/car/mg/carcontroller.py               |   2 +
- opendbc/car/mg/carstate.py                    |  39 +-
- opendbc/car/mg/fingerprints.py                |  11 +
- opendbc/car/mg/interface.py                   |  12 +-
- opendbc/car/mg/mgcan.py                       |   3 +-
- opendbc/car/mg/values.py                      |  50 ++-
+ opendbc/car/docs_definitions.py               |   4 +
  opendbc/car/tesla/carcontroller.py            |  25 +-
  opendbc/car/tesla/carstate.py                 | 129 +++++-
  opendbc/car/tesla/fingerprints.py             |  43 ++
- opendbc/car/tesla/interface.py                |  44 +-
- opendbc/car/tesla/radar_interface.py          |  70 +++-
+ opendbc/car/tesla/interface.py                |  42 +-
+ opendbc/car/tesla/radar_interface.py          |  65 ++-
  opendbc/car/tesla/teslacan.py                 |   2 +-
  opendbc/car/tesla/teslacan_legacy.py          |  53 +++
  opendbc/car/tesla/values.py                   |  88 +++-
- opendbc/car/tests/routes.py                   |   5 +
+ opendbc/car/tests/routes.py                   |   3 +
  opendbc/car/tests/test_fw_fingerprint.py      |   6 +-
- opendbc/car/torque_data/override.toml         |   7 +
+ opendbc/car/torque_data/override.toml         |   6 +
  .../dbc/generator/tesla/tesla_radar_bosch.py  |   2 +-
- opendbc/dbc/mg.dbc                            |  19 +-
  opendbc/dbc/tesla_can.dbc                     |  34 +-
- opendbc/dbc/tesla_raven_party.dbc             | 115 ++++++
- opendbc/safety/declarations.h                 |   1 +
- opendbc/safety/modes/mg.h                     |  70 +---
- opendbc/safety/modes/tesla_legacy.h           | 291 +++++++++++++
- opendbc/safety/safety.h                       |   3 +
- opendbc/safety/tests/test_mg.py               |  49 +--
+ opendbc/dbc/tesla_raven_party.dbc             | 115 +++++
+ opendbc/safety/declarations.h                 |   8 +
+ opendbc/safety/modes/tesla_legacy.h           | 276 ++++++++++++
+ opendbc/safety/safety.h                       |   2 +
  opendbc/safety/tests/test_tesla_hw1.py        | 312 ++++++++++++++
- opendbc/safety/tests/test_tesla_hw23.py       | 391 ++++++++++++++++++
- 31 files changed, 1728 insertions(+), 156 deletions(-)
+ opendbc/safety/tests/test_tesla_hw23.py       | 398 ++++++++++++++++++
+ 22 files changed, 1585 insertions(+), 31 deletions(-)
  create mode 100644 opendbc/car/tesla/teslacan_legacy.py
  create mode 100644 opendbc/dbc/tesla_raven_party.dbc
  create mode 100644 opendbc/safety/modes/tesla_legacy.h
@@ -50,10 +41,10 @@ Subject: [PATCH 1/3] xnor-tech: Tesla legacy & MG support, external panda
  create mode 100755 opendbc/safety/tests/test_tesla_hw23.py
 
 diff --git a/opendbc/car/__init__.py b/opendbc/car/__init__.py
-index 65a9044e..d22ffef5 100644
+index 02e33831..5d40c46f 100644
 --- a/opendbc/car/__init__.py
 +++ b/opendbc/car/__init__.py
-@@ -90,7 +90,7 @@ class Bus(StrEnum):
+@@ -88,7 +88,7 @@ class Bus(StrEnum):
    main = auto()
    party = auto()
    ap_party = auto()
@@ -63,10 +54,10 @@ index 65a9044e..d22ffef5 100644
  def rate_limit(new_value, last_value, dw_step, up_step):
    return float(np.clip(new_value, last_value + dw_step, last_value + up_step))
 diff --git a/opendbc/car/car.capnp b/opendbc/car/car.capnp
-index 8d26c8ee..464743e3 100644
+index 66b8eb87..9ceda5c0 100644
 --- a/opendbc/car/car.capnp
 +++ b/opendbc/car/car.capnp
-@@ -652,6 +652,7 @@ struct CarParams {
+@@ -648,6 +648,7 @@ struct CarParams {
      volvo @36;
      bmw @37;
      mg @38;
@@ -75,18 +66,10 @@ index 8d26c8ee..464743e3 100644
  
    enum SteerControlType {
 diff --git a/opendbc/car/docs_definitions.py b/opendbc/car/docs_definitions.py
-index 75edf795..d36963e6 100644
+index 773b74f0..07fb2252 100644
 --- a/opendbc/car/docs_definitions.py
 +++ b/opendbc/car/docs_definitions.py
-@@ -134,6 +134,7 @@ class CarHarness(EnumBase):
-   obd_ii = BaseCarHarness("OBD-II connector", parts=[Cable.long_obdc_cable], has_connector=False)
-   gm = BaseCarHarness("GM connector", parts=[Accessory.harness_box])
-   gmsdgm = BaseCarHarness("GM SDGM connector", parts=[Accessory.harness_box, Accessory.comma_power, Cable.long_obdc_cable])
-+  mg_a = BaseCarHarness("MG A connector")
-   nissan_a = BaseCarHarness("Nissan A connector", parts=[Accessory.harness_box, Accessory.comma_power, Cable.long_obdc_cable])
-   nissan_b = BaseCarHarness("Nissan B connector", parts=[Accessory.harness_box, Accessory.comma_power, Cable.long_obdc_cable])
-   mazda = BaseCarHarness("Mazda connector")
-@@ -143,6 +144,10 @@ class CarHarness(EnumBase):
+@@ -144,6 +144,10 @@ class CarHarness(EnumBase):
    rivian_b = BaseCarHarness("Rivian B connector", parts=[Accessory.harness_box, Accessory.comma_power, Cable.long_obdc_cable])
    tesla_a = BaseCarHarness("Tesla A connector", parts=[Accessory.harness_box, Cable.long_obdc_cable])
    tesla_b = BaseCarHarness("Tesla B connector", parts=[Accessory.harness_box, Cable.long_obdc_cable])
@@ -97,285 +80,6 @@ index 75edf795..d36963e6 100644
    psa_a = BaseCarHarness("PSA A connector", parts=[Accessory.harness_box, Cable.long_obdc_cable])
  
  
-diff --git a/opendbc/car/mg/carcontroller.py b/opendbc/car/mg/carcontroller.py
-index 1f525768..30512519 100644
---- a/opendbc/car/mg/carcontroller.py
-+++ b/opendbc/car/mg/carcontroller.py
-@@ -15,11 +15,13 @@ class CarController(CarControllerBase):
- 
-   def update(self, CC, CS, now_nanos):
-     actuators = CC.actuators
-+
-     can_sends = []
- 
-     # steering command
-     if self.frame % CarControllerParams.STEER_STEP == 0:
-       if CC.latActive:
-+        # calculate steer and also set limits due to driver torque
-         new_torque = int(round(actuators.torque * CarControllerParams.STEER_MAX))
-         apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last, CS.out.steeringTorque, CarControllerParams)
-       else:
-diff --git a/opendbc/car/mg/carstate.py b/opendbc/car/mg/carstate.py
-index 7998d425..51d3da49 100644
---- a/opendbc/car/mg/carstate.py
-+++ b/opendbc/car/mg/carstate.py
-@@ -1,21 +1,16 @@
- from opendbc.can.parser import CANParser
- from opendbc.car import Bus, structs
- from opendbc.car.interfaces import CarStateBase
--from opendbc.car.mg.values import DBC
-+from opendbc.car.mg.values import CAR, DBC, GEAR_MAP
- from opendbc.car.common.conversions import Conversions as CV
- 
- GearShifter = structs.CarState.GearShifter
- 
--GEAR_MAP = {
--  0: GearShifter.unknown,
--  15: GearShifter.park,
--  14: GearShifter.reverse,
--  13: GearShifter.neutral,
--  **{i: GearShifter.drive for i in range(1, 9)},
--}
--
- 
- class CarState(CarStateBase):
-+  def __init__(self, CP):
-+    super().__init__(CP)
-+
-   def update(self, can_parsers) -> structs.CarState:
-     cp = can_parsers[Bus.pt]
-     cp_cam = can_parsers[Bus.cam]
-@@ -30,7 +25,10 @@ class CarState(CarStateBase):
-     ret.gasPressed = cp.vl["GW_HSC2_HCU_FrP00"]["EPTAccelActuPosHSC2"] > 0
- 
-     # Brake pedal
--    ret.brakePressed = cp.vl["EHBS_HSC2_FrP00"]["BrkPdlAppdHSC2"] == 1
-+    if self.CP.carFingerprint == CAR.MG_ZS_EV:
-+      ret.brakePressed = cp.vl["GW_HSC2_HCU_FrP00"]["EPTBrkPdlDscrtInptStsHSC2"] == 1
-+    else:
-+      ret.brakePressed = cp.vl["EHBS_HSC2_FrP00"]["BrkPdlAppdHSC2"] == 1
- 
-     # Steering wheel
-     ret.steeringAngleDeg = cp.vl["SAS_HSC2_FrP00"]["StrgWhlAngHSC2"]
-@@ -39,24 +37,21 @@ class CarState(CarStateBase):
-     ret.steeringTorqueEps = cp.vl["EPS_HSC2_FrP03"]["ChLKARespToqHSC2"]
-     ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > 1.0, 5)
- 
--    ret.steerFaultTemporary = cp_cam.vl["FVCM_HSC2_FrP02"]["LDWSysFltStsHSC2"] != 0
-+    ret.steerFaultTemporary = cp_cam.vl["FVCM_HSC2_FrP02"]["LDWSysFltStsHSC2"] != 0  # TODO: validate
- 
-     # Cruise state
-     ret.cruiseState.enabled = cp.vl["RADAR_HSC2_FrP00"]["ACCSysSts_RadarHSC2"] in (2, 3)  # Active, Override
--    ret.cruiseState.available = cp.vl["RADAR_HSC2_FrP00"]["ACCSysSts_RadarHSC2"] != 0
--    ret.cruiseState.standstill = False
-+    ret.cruiseState.available = True
-+    ret.cruiseState.standstill = False  # TODO
-     ret.cruiseState.speed = cp.vl["RADAR_HSC2_FrP02"]["ACCDrvrSelTrgtSpd_RadarHSC2"] * CV.KPH_TO_MS
- 
--    ret.accFaulted = cp.vl["RADAR_HSC2_FrP00"]["ACCSysFltSts_SCSHSC2"] != 0
-+    ret.accFaulted = cp_cam.vl["FVCM_HSC2_FrP02"]["TJAICASysFltStsHSC2"] != 0  # TODO: validate
- 
-     # Gear
-     ret.gearShifter = GEAR_MAP.get(int(cp.vl["GW_HSC2_ECM_FrP04"]["TrEstdGearHSC2"]), GearShifter.unknown)
- 
-     # Doors
--    ret.doorOpen = any([cp.vl["GW_HSC2_BCM_FrP04"]["DrvrDoorOpenStsHSC2"],
--                        cp.vl["GW_HSC2_BCM_FrP04"]["FrtPsngDoorOpenStsHSC2"],
--                        cp.vl["GW_HSC2_BCM_FrP04"]["RLDoorOpenStsHSC2"],
--                        cp.vl["GW_HSC2_BCM_FrP04"]["RRDoorOpenStsHSC2"]])
-+    ret.doorOpen = False  # TODO
- 
-     # Blinkers
-     ret.leftBlinker = cp.vl["GW_HSC2_BCM_FrP04"]["DircnIndLampSwStsHSC2"] == 1
-@@ -65,11 +60,19 @@ class CarState(CarStateBase):
-     # Seatbelt
-     ret.seatbeltUnlatched = cp.vl["GW_HSC2_SDM_FrP00"]["DrvrSbltAtcHSC2"] != 1
- 
-+    # Blindspot
-+    # ret.leftBlindspot = False
-+    # ret.rightBlindspot = False
-+
-+    # AEB
-+    ret.stockAeb = False
-+
-     return ret
- 
-   @staticmethod
-   def get_can_parsers(CP):
-     return {
-       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], 0),
-+      Bus.radar: CANParser(DBC[CP.carFingerprint][Bus.pt], [], 1),
-       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], 2),
-     }
-diff --git a/opendbc/car/mg/fingerprints.py b/opendbc/car/mg/fingerprints.py
-index 6dc0f99e..ea5ddcf0 100644
---- a/opendbc/car/mg/fingerprints.py
-+++ b/opendbc/car/mg/fingerprints.py
-@@ -15,4 +15,15 @@ FW_VERSIONS = {
-       b'\x10y\x000\x01',
-     ],
-   },
-+  CAR.MG_ZS_EV: {
-+    (Ecu.eps, 0x721, None): [
-+      b'\x11\x06c\x94\x01',
-+    ],
-+    (Ecu.fwdCamera, 0x733, None): [
-+      b'\x11\x03\t!\x01',
-+    ],
-+    (Ecu.fwdRadar, 0x734, None): [
-+      b'\x11\x03\t\x18\x01',
-+    ],
-+  },
- }
-diff --git a/opendbc/car/mg/interface.py b/opendbc/car/mg/interface.py
-index 4730cc20..f98156e1 100644
---- a/opendbc/car/mg/interface.py
-+++ b/opendbc/car/mg/interface.py
-@@ -2,6 +2,7 @@ from opendbc.car import get_safety_config, structs
- from opendbc.car.interfaces import CarInterfaceBase
- from opendbc.car.mg.carcontroller import CarController
- from opendbc.car.mg.carstate import CarState
-+from opendbc.car.mg.values import CAR, MgSafetyFlags
- 
- 
- class CarInterface(CarInterfaceBase):
-@@ -11,15 +12,24 @@ class CarInterface(CarInterfaceBase):
-   @staticmethod
-   def _get_params(ret: structs.CarParams, candidate, fingerprint, car_fw, alpha_long, is_release, docs) -> structs.CarParams:
-     ret.brand = "mg"
--    ret.dashcamOnly = True
- 
-     ret.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.mg)]
- 
-+    if candidate == CAR.MG_ZS_EV:
-+      ret.safetyConfigs[0].safetyParam |= MgSafetyFlags.ALT_BRAKE.value
-+
-     ret.steerActuatorDelay = 0.3
-     CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
- 
-     ret.steerControlType = structs.CarParams.SteerControlType.torque
-     ret.radarUnavailable = True
-+
-     ret.alphaLongitudinalAvailable = False
-+    if alpha_long:
-+      ret.openpilotLongitudinalControl = True
-+      ret.safetyConfigs[0].safetyParam |= MgSafetyFlags.LONG_CONTROL.value
-+
-+    ret.longitudinalActuatorDelay = 0.35
-+    ret.stopAccel = 0
- 
-     return ret
-diff --git a/opendbc/car/mg/mgcan.py b/opendbc/car/mg/mgcan.py
-index bb83246a..18894d3c 100644
---- a/opendbc/car/mg/mgcan.py
-+++ b/opendbc/car/mg/mgcan.py
-@@ -1,5 +1,5 @@
- def calc_checksum(values):
--  lka_req_toq = values['LKAReqToqHSC2'] + 0x400
-+  lka_req_toq = values['LKAReqToqHSC2'] + 1024
-   lka_req_toq_sts = values['LKAReqToqStsHSC2']
-   lka_req_toq_v = values['LKAReqToqVHSC2']
-   lka_alv_rc = values['LKAAlvRCHSC2']
-@@ -12,6 +12,7 @@ def calc_checksum(values):
- 
- 
- def create_lka_steering(packer, counter, apply_torque, active):
-+
-   values = {
-     "LKAReqToqHSC2": apply_torque,
-     "LKAReqToqVHSC2": 0,
-diff --git a/opendbc/car/mg/values.py b/opendbc/car/mg/values.py
-index 6c606a40..220a283e 100644
---- a/opendbc/car/mg/values.py
-+++ b/opendbc/car/mg/values.py
-@@ -1,27 +1,44 @@
- from dataclasses import dataclass, field
-+from enum import IntFlag
- 
--from opendbc.car import Bus, CarSpecs, DbcDict, PlatformConfig, Platforms
-+from opendbc.car import Bus, CarSpecs, DbcDict, PlatformConfig, Platforms, structs, uds
- from opendbc.car.docs_definitions import CarHarness, CarDocs, CarParts
--from opendbc.car.fw_query_definitions import FwQueryConfig, Request, StdQueries
-+from opendbc.car.fw_query_definitions import FwQueryConfig, Request, StdQueries, p16
- 
- 
- @dataclass
- class MgCarDocs(CarDocs):
-   package: str = "All"
--  car_parts: CarParts = field(default_factory=CarParts.common([CarHarness.vw_a]))
-+  car_parts: CarParts = field(default_factory=CarParts.common([CarHarness.mg_a]))
- 
- 
- @dataclass
- class MgPlatformConfig(PlatformConfig):
--  dbc_dict: DbcDict = field(default_factory=lambda: {Bus.pt: 'mg'})
-+  dbc_dict: DbcDict = field(default_factory=lambda: {Bus.pt: 'mg', Bus.radar: 'mg'})
- 
- 
- class CAR(Platforms):
--  MG_5_EV = MgPlatformConfig([MgCarDocs("MG 5 EV 2021")], CarSpecs(mass=1640., wheelbase=2.66, steerRatio=15.8))
-+  MG_5_EV = MgPlatformConfig(
-+    [
-+      MgCarDocs("MG 5 EV 2021-24"),
-+    ],
-+    CarSpecs(mass=1640., wheelbase=2.66, steerRatio=15.8),
-+  )
- 
-+  MG_ZS_EV = MgPlatformConfig(
-+    [
-+      MgCarDocs("MG ZS EV 2022"),
-+    ],
-+    CarSpecs(mass=1590., wheelbase=2.58, steerRatio=15.8),
-+  )
-+
-+
-+MG_VERSION_REQUEST = bytes([uds.SERVICE_TYPE.READ_DATA_BY_IDENTIFIER]) + \
-+  p16(0xf1a0)
-+MG_VERSION_RESPONSE = bytes([uds.SERVICE_TYPE.READ_DATA_BY_IDENTIFIER + 0x40])
- 
- FW_QUERY_CONFIG = FwQueryConfig(
--  fw_version_regex=br"\x10[\x00-\xff]{3}\x01",
-+  fw_version_regex=br"[\x00-\xff]{5}",
-   requests=[
-     Request(
-       [StdQueries.TESTER_PRESENT_REQUEST, StdQueries.MANUFACTURER_ECU_HARDWARE_NUMBER_REQUEST],
-@@ -31,17 +48,34 @@ FW_QUERY_CONFIG = FwQueryConfig(
-   ],
- )
- 
-+GEAR_MAP = {
-+  0: structs.CarState.GearShifter.unknown,
-+  15: structs.CarState.GearShifter.park,
-+  14: structs.CarState.GearShifter.reverse,
-+  13: structs.CarState.GearShifter.neutral,
-+  **{i: structs.CarState.GearShifter.drive for i in range(1, 9)},
-+}
-+
-+
- class CarControllerParams:
-   STEER_STEP = 2  # FVCM_HSC2_FrP03 message frequency 50Hz
-   STEER_MAX = 300
--  STEER_DELTA_UP = 6       # Max torque reached in 1.00s (STEER_MAX / (50Hz * 1.00))
--  STEER_DELTA_DOWN = 10    # Min torque reached in 0.60s (STEER_MAX / (50Hz * 0.60))
-+  STEER_DELTA_UP = 10      # torque increase per refresh
-+  STEER_DELTA_DOWN = 15    # torque decrease per refresh
-   STEER_DRIVER_ALLOWANCE = 100  # allowed driver torque before start limiting
-   STEER_DRIVER_MULTIPLIER = 2  # weight driver torque
-   STEER_DRIVER_FACTOR = 100
- 
-+  ACCEL_MIN = -3.5  # m/s^2
-+  ACCEL_MAX = 2.0  # m/s^2
-+
-   def __init__(self, CP):
-     pass
- 
- 
-+class MgSafetyFlags(IntFlag):
-+  LONG_CONTROL = 1
-+  ALT_BRAKE = 2
-+
-+
- DBC = CAR.create_dbc_map()
 diff --git a/opendbc/car/tesla/carcontroller.py b/opendbc/car/tesla/carcontroller.py
 index 8b7d9989..e974099e 100644
 --- a/opendbc/car/tesla/carcontroller.py
@@ -428,13 +132,13 @@ index 8b7d9989..e974099e 100644
      # Longitudinal control
      if self.CP.openpilotLongitudinalControl:
 diff --git a/opendbc/car/tesla/carstate.py b/opendbc/car/tesla/carstate.py
-index 4dc283a5..eb44677e 100644
+index e6f0097a..ff6c8e22 100644
 --- a/opendbc/car/tesla/carstate.py
 +++ b/opendbc/car/tesla/carstate.py
-@@ -5,13 +5,32 @@ from opendbc.car.carlog import carlog
+@@ -3,13 +3,32 @@ from opendbc.can import CANDefine, CANParser
+ from opendbc.car import Bus, structs
  from opendbc.car.common.conversions import Conversions as CV
  from opendbc.car.interfaces import CarStateBase
- from opendbc.car.tesla.teslacan import get_steer_ctrl_type
 -from opendbc.car.tesla.values import DBC, CANBUS, GEAR_MAP, STEER_THRESHOLD, TeslaFlags
 +from opendbc.car.tesla.values import DBC, CANBUS, GEAR_MAP, STEER_THRESHOLD, TeslaFlags, TeslaLegacyParams, CAR, LEGACY_CARS
  
@@ -466,7 +170,7 @@ index 4dc283a5..eb44677e 100644
  
      self.autopark = False
      self.autopark_prev = False
-@@ -32,6 +51,9 @@ class CarState(CarStateBase):
+@@ -28,6 +47,9 @@ class CarState(CarStateBase):
      self.cruise_enabled_prev = cruise_enabled
  
    def update(self, can_parsers) -> structs.CarState:
@@ -476,7 +180,7 @@ index 4dc283a5..eb44677e 100644
      cp_party = can_parsers[Bus.party]
      cp_ap_party = can_parsers[Bus.ap_party]
      ret = structs.CarState()
-@@ -136,8 +158,111 @@ class CarState(CarStateBase):
+@@ -115,8 +137,111 @@ class CarState(CarStateBase):
  
      return ret
  
@@ -589,13 +293,13 @@ index 4dc283a5..eb44677e 100644
        Bus.party: CANParser(DBC[CP.carFingerprint][Bus.party], [], CANBUS.party),
        Bus.ap_party: CANParser(DBC[CP.carFingerprint][Bus.party], [], CANBUS.autopilot_party)
 diff --git a/opendbc/car/tesla/fingerprints.py b/opendbc/car/tesla/fingerprints.py
-index 95e367b5..87e3e41d 100644
+index c87b9162..de38e8f4 100644
 --- a/opendbc/car/tesla/fingerprints.py
 +++ b/opendbc/car/tesla/fingerprints.py
-@@ -45,12 +45,55 @@ FW_VERSIONS = {
-       b'TeMYG4_Main_0.0.0 (78),Y4003.06.0',
-       b'TeMYG4_SingleECU_0.0.0 (28),Y4S002.23.0',
+@@ -58,12 +58,55 @@ FW_VERSIONS = {
        b'TeMYG4_SingleECU_0.0.0 (33),Y4S002.26',
+       b'TeMYG4_Main_0.0.0 (87),Y4003.09.3',
+       b'TeMYG4_Main_0.0.0 (92),Y4003.10.2',
 +      b'TeMYG4_Main_0.0.0 (67),Y4OC003.04.3',
 +      b'TeMYG4_Main_0.0.0 (77),Y4OC003.06.5',
 +      b'TeMYG4_Main_0.0.0 (78),Y4OC003.07.0',
@@ -649,15 +353,15 @@ index 95e367b5..87e3e41d 100644
    },
  }
 diff --git a/opendbc/car/tesla/interface.py b/opendbc/car/tesla/interface.py
-index b55e35e3..30a9c2c9 100644
+index 659ab3a3..fdf1ed9e 100644
 --- a/opendbc/car/tesla/interface.py
 +++ b/opendbc/car/tesla/interface.py
 @@ -2,7 +2,7 @@ from opendbc.car import Bus, get_safety_config, structs
  from opendbc.car.interfaces import CarInterfaceBase
  from opendbc.car.tesla.carcontroller import CarController
  from opendbc.car.tesla.carstate import CarState
--from opendbc.car.tesla.values import TeslaSafetyFlags, TeslaFlags, CANBUS, CAR, DBC, FSD_14_FW, Ecu
-+from opendbc.car.tesla.values import TeslaSafetyFlags, TeslaFlags, CANBUS, CAR, DBC, FSD_14_FW, Ecu, TeslaLegacyParams, LEGACY_CARS
+-from opendbc.car.tesla.values import TeslaSafetyFlags, TeslaFlags, CANBUS, CAR, DBC
++from opendbc.car.tesla.values import TeslaSafetyFlags, TeslaFlags, CANBUS, CAR, DBC, TeslaLegacyParams, LEGACY_CARS
  from opendbc.car.tesla.radar_interface import RadarInterface, RADAR_START_ADDR
  
  
@@ -671,14 +375,10 @@ index b55e35e3..30a9c2c9 100644
      ret.brand = "tesla"
  
      ret.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.tesla)]
-@@ -44,6 +47,43 @@ class CarInterface(CarInterfaceBase):
-       ret.flags |= TeslaFlags.FSD_14.value
-       ret.safetyConfigs[0].safetyParam |= TeslaSafetyFlags.FSD_14.value
+@@ -51,3 +54,40 @@ class CarInterface(CarInterfaceBase):
+                        (not das_steering_3_bit and not docs))  # the car's software needs to be updated
  
--    ret.dashcamOnly = candidate in (CAR.TESLA_MODEL_X,)  # dashcam only, pending find invalidLkasSetting signal
-+      # ret.dashcamOnly = candidate in (CAR.TESLA_MODEL_X) # dashcam only, pending find invalidLkasSetting signal
-+
-+    return ret
+     return ret
 +
 +  @staticmethod
 +  def _get_params_sx(ret: structs.CarParams, candidate, fingerprint, car_fw, alpha_long, is_release, docs) -> structs.CarParams:
@@ -714,13 +414,13 @@ index b55e35e3..30a9c2c9 100644
 +    ret.safetyConfigs[0].safetyParam |= TeslaSafetyFlags.LONG_CONTROL.value
 +
 +    # ret.dashcamOnly = candidate in (CAR.TESLA_MODEL_X) # dashcam only, pending find invalidLkasSetting signal
- 
-     return ret
++
++    return ret
 diff --git a/opendbc/car/tesla/radar_interface.py b/opendbc/car/tesla/radar_interface.py
-index c1072dbe..059430c3 100644
+index 8fad6df2..b5b44e51 100644
 --- a/opendbc/car/tesla/radar_interface.py
 +++ b/opendbc/car/tesla/radar_interface.py
-@@ -1,31 +1,60 @@
+@@ -1,44 +1,78 @@
  from opendbc.can import CANParser
  from opendbc.car import Bus, structs
  from opendbc.car.interfaces import RadarInterfaceBase
@@ -773,9 +473,6 @@ index c1072dbe..059430c3 100644
  class RadarInterface(RadarInterfaceBase):
    def __init__(self, CP):
      super().__init__(CP)
-     self.updated_messages = set()
--    self.trigger_msg = RADAR_START_ADDR + RADAR_MSG_COUNT - 1
-+
 +    self.bosch_radar = _is_bosch_radar(CP)
 +    self.continental_radar = not self.bosch_radar and not CP.radarUnavailable
 +
@@ -785,47 +482,37 @@ index c1072dbe..059430c3 100644
 +    else:
 +      self.trigger_msg = RADAR_START_ADDR + RADAR_MSG_COUNT - 1
 +      self.num_points = RADAR_MSG_COUNT // 2
++
+     self.rcp = None if CP.radarUnavailable else get_radar_can_parser(CP)
+-    self.trigger_msg = RADAR_START_ADDR + RADAR_MSG_COUNT - 1
  
-     self.radar_off_can = CP.radarUnavailable
-     self.rcp = get_radar_can_parser(CP)
-@@ -37,8 +66,9 @@ class RadarInterface(RadarInterfaceBase):
-     vls = self.rcp.update(can_strings)
-     self.updated_messages.update(vls)
- 
-+    ret = structs.RadarData()
-     if self.trigger_msg not in self.updated_messages:
--      return None
-+      return ret
- 
-     rr = self._update(self.updated_messages)
-     self.updated_messages.clear()
-@@ -53,13 +83,18 @@ class RadarInterface(RadarInterfaceBase):
-     if not self.rcp.can_valid:
+   def _update(self, rcp, updated_messages):
+     ret = structs.RadarData()
+     if not rcp.can_valid:
        ret.errors.canError = True
  
--    radar_status = self.rcp.vl['RadarStatus']
+-    radar_status = rcp.vl['RadarStatus']
 -    if radar_status['shortTermUnavailable']:
 -      ret.errors.radarUnavailableTemporary = True
 -    if radar_status['sensorBlocked'] or radar_status['vehDynamicsError']:
 -      ret.errors.radarFault = True
--
--    for i in range(RADAR_MSG_COUNT // 2):
 +    if self.continental_radar:
-+      radar_status = self.rcp.vl['RadarStatus']
++      radar_status = rcp.vl['RadarStatus']
 +      if radar_status['shortTermUnavailable']:
 +        ret.errors.radarUnavailableTemporary = True
 +      if radar_status['sensorBlocked'] or radar_status['vehDynamicsError']:
 +        ret.errors.radarFault = True
 +    elif self.bosch_radar:
-+      radar_status = self.rcp.vl['TeslaRadarSguInfo']
++      radar_status = rcp.vl['TeslaRadarSguInfo']
 +      if radar_status['RADC_HWFail']:
 +        ret.errors.radarFault = True
-+
-+    for i in range(self.num_points):
-       msg_a = self.rcp.vl[f'RadarPoint{i}_A']
-       msg_b = self.rcp.vl[f'RadarPoint{i}_B']
  
-@@ -72,6 +107,11 @@ class RadarInterface(RadarInterfaceBase):
+-    for i in range(RADAR_MSG_COUNT // 2):
++    for i in range(self.num_points):
+       msg_a = rcp.vl[f'RadarPoint{i}_A']
+       msg_b = rcp.vl[f'RadarPoint{i}_B']
+ 
+@@ -51,6 +85,11 @@ class RadarInterface(RadarInterfaceBase):
            del self.pts[i]
          continue
  
@@ -838,10 +525,10 @@ index c1072dbe..059430c3 100644
          self.pts[i] = structs.RadarData.RadarPoint()
          self.pts[i].trackId = self.track_id
 diff --git a/opendbc/car/tesla/teslacan.py b/opendbc/car/tesla/teslacan.py
-index 902cc31b..c30898ab 100644
+index 7d6bf7b5..a5123263 100644
 --- a/opendbc/car/tesla/teslacan.py
 +++ b/opendbc/car/tesla/teslacan.py
-@@ -43,7 +43,7 @@ class TeslaCAN:
+@@ -31,7 +31,7 @@ class TeslaCAN:
      }
      return self.packer.make_can_msg("DAS_control", CANBUS.party, values)
  
@@ -910,16 +597,16 @@ index 00000000..6a48296f
 +    values["APS_eacMonitorChecksum"] = self.checksum(0x27d, data[:2])
 +    return self.packers[CANBUS.party].make_can_msg("APS_eacMonitor", CANBUS.party, values)
 diff --git a/opendbc/car/tesla/values.py b/opendbc/car/tesla/values.py
-index cceac33b..eece6749 100644
+index 6da33ecb..974e42c9 100644
 --- a/opendbc/car/tesla/values.py
 +++ b/opendbc/car/tesla/values.py
-@@ -62,16 +62,84 @@ class CAR(Platforms):
+@@ -63,16 +63,84 @@ class CAR(Platforms):
      [TeslaCarDocsHW4("Tesla Model X (with HW4) 2024")],
-     CarSpecs(mass=2495., wheelbase=2.960, steerRatio=12.0),
+     CarSpecs(wheelbase=2.960, steerRatio=12.0),
    )
 +  TESLA_MODEL_X_HW1 = TeslaPlatformConfig(
 +    [CarDocs("Tesla Model X (with HW1) 2014-16", "All", car_parts=CarParts.common([CarHarness.tesla_model_x_hw1]))],
-+    CarSpecs(mass=2447., wheelbase=2.960, steerRatio=15.0),
++    CarSpecs(wheelbase=2.960, steerRatio=15.0),
 +    {
 +      Bus.chassis: 'tesla_can',
 +      Bus.party: 'tesla_can',
@@ -929,7 +616,7 @@ index cceac33b..eece6749 100644
 +  )
 +  TESLA_MODEL_X_HW2 = TeslaPlatformConfig(
 +    [CarDocs("Tesla Model X (with HW2) 2016-19", "All", car_parts=CarParts.common([CarHarness.tesla_model_sx_hw2]))],
-+    CarSpecs(mass=2100., wheelbase=2.960, steerRatio=15.0),
++    CarSpecs(wheelbase=2.960, steerRatio=15.0),
 +    {
 +      Bus.chassis: 'tesla_can',
 +      Bus.party: 'tesla_can',
@@ -939,11 +626,11 @@ index cceac33b..eece6749 100644
 +  )
 +  TESLA_MODEL_S = TeslaPlatformConfig(
 +    [TeslaCarDocsHW4("Tesla Model S (with HW4) 2024")],
-+    CarSpecs(mass=2166., wheelbase=2.960, steerRatio=12.0),
++    CarSpecs(wheelbase=2.960, steerRatio=12.0),
 +  )
 +  TESLA_MODEL_S_HW1 = TeslaPlatformConfig(
 +    [CarDocs("Tesla Model S (with HW1) 2014-16", "All", car_parts=CarParts.common([CarHarness.tesla_model_s_hw1]))],
-+    CarSpecs(mass=2100., wheelbase=2.960, steerRatio=15.0),
++    CarSpecs(wheelbase=2.960, steerRatio=15.0),
 +    {
 +      Bus.chassis: 'tesla_can',
 +      Bus.party: 'tesla_can',
@@ -953,7 +640,7 @@ index cceac33b..eece6749 100644
 +  )
 +  TESLA_MODEL_S_HW2 = TeslaPlatformConfig(
 +    [CarDocs("Tesla Model S (with HW2) 2017-19", "All", car_parts=CarParts.common([CarHarness.tesla_model_sx_hw2]))],
-+    CarSpecs(mass=2100., wheelbase=2.960, steerRatio=15.0),
++    CarSpecs(wheelbase=2.960, steerRatio=15.0),
 +    {
 +      Bus.chassis: 'tesla_can',
 +      Bus.party: 'tesla_can',
@@ -963,7 +650,7 @@ index cceac33b..eece6749 100644
 +  )
 +  TESLA_MODEL_S_HW3 = TeslaPlatformConfig(
 +    [CarDocs("Tesla Model S (with HW3) 2020-23", "All", car_parts=CarParts.common([CarHarness.tesla_model_sx_hw3]))],
-+    CarSpecs(mass=2100., wheelbase=2.960, steerRatio=15.0),
++    CarSpecs(wheelbase=2.960, steerRatio=15.0),
 +    {
 +      Bus.chassis: 'tesla_can',
 +      Bus.party: 'tesla_raven_party',
@@ -1000,7 +687,7 @@ index cceac33b..eece6749 100644
    ]
  )
  
-@@ -94,8 +162,14 @@ FSD_14_FW = {
+@@ -80,8 +148,14 @@ FW_QUERY_CONFIG = FwQueryConfig(
  class CANBUS:
    party = 0
    vehicle = 1
@@ -1015,7 +702,7 @@ index cceac33b..eece6749 100644
  
  GEAR_MAP = {
    "DI_GEAR_INVALID": CarState.GearShifter.unknown,
-@@ -122,9 +196,17 @@ class CarControllerParams:
+@@ -108,11 +182,19 @@ class CarControllerParams:
    JERK_LIMIT_MIN = -4.9  # m/s^3, ACC faults at 5.0
  
  
@@ -1025,7 +712,9 @@ index cceac33b..eece6749 100644
 +
  class TeslaSafetyFlags(IntFlag):
    LONG_CONTROL = 1
-   FSD_14 = 2
+ 
+   # deprecated flags
+   DAS_STEERING_3_BIT_DEPRECATED = 2
 +  FLAG_EXTERNAL_PANDA = 4
 +  FLAG_HW1 = 8
 +  FLAG_HW2 = 16
@@ -1033,30 +722,28 @@ index cceac33b..eece6749 100644
  
  
  class TeslaFlags(IntFlag):
-@@ -136,3 +218,5 @@ class TeslaFlags(IntFlag):
+@@ -127,3 +209,5 @@ class TeslaFlags(IntFlag):
  DBC = CAR.create_dbc_map()
  
  STEER_THRESHOLD = 1
 +
 +LEGACY_CARS = (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_S_HW2, CAR.TESLA_MODEL_S_HW3, CAR.TESLA_MODEL_X_HW1, CAR.TESLA_MODEL_X_HW2)
 diff --git a/opendbc/car/tests/routes.py b/opendbc/car/tests/routes.py
-index 492e5679..87f85095 100644
+index a423a237..6b457692 100644
 --- a/opendbc/car/tests/routes.py
 +++ b/opendbc/car/tests/routes.py
-@@ -352,6 +352,11 @@ routes = [
-   CarTestRoute("c8a98e58647765ad/00000002--84e4746136", TESLA.TESLA_MODEL_Y),
-   CarTestRoute("2c912ca5de3b1ee9/0000025d--6eb6bcbca4", TESLA.TESLA_MODEL_Y, segment=4),
-   CarTestRoute("bdda168c0c35fad7/00000001--5c5a36ec06", TESLA.TESLA_MODEL_X), # openpilot longitudinal
+@@ -360,6 +360,9 @@ routes = [
+ 
+   CarTestRoute("79d0f04c82980004/00000003--fb0b5d9cfc", TESLA.TESLA_MODEL_3), # HW4 2025
+   CarTestRoute("aebd8f1d4ea16066/000002d8--5850d3ea5c", TESLA.TESLA_MODEL_Y), # openpilot longitudinal
 +  CarTestRoute("9227f2c54e175788/00000000--650ad7d3e0", TESLA.TESLA_MODEL_S_HW1),
 +  CarTestRoute("026a62571e42f996/00000000--75adbce194", TESLA.TESLA_MODEL_S_HW2),
 +  CarTestRoute("66c1699b7697267d/00000176--4b6b80db68", TESLA.TESLA_MODEL_S_HW3),
-+
-+  CarTestRoute("5d61e2f6e1f247f3/00000054--d3dfb01b34", MG.MG_5_EV),
  
    CarTestRoute("5d61e2f6e1f247f3/00000054--d3dfb01b34", MG.MG_5_EV),
  
 diff --git a/opendbc/car/tests/test_fw_fingerprint.py b/opendbc/car/tests/test_fw_fingerprint.py
-index 16d415ef..d8531680 100644
+index 46f36da7..a9c313f0 100644
 --- a/opendbc/car/tests/test_fw_fingerprint.py
 +++ b/opendbc/car/tests/test_fw_fingerprint.py
 @@ -271,7 +271,7 @@ class TestFwFingerprintTiming(unittest.TestCase):
@@ -1068,7 +755,7 @@ index 16d415ef..d8531680 100644
      brand_ref_times = {
        'gm': 1.0,
        'body': 0.1,
-@@ -280,14 +280,14 @@ class TestFwFingerprintTiming(unittest.TestCase):
+@@ -281,14 +281,14 @@ class TestFwFingerprintTiming(unittest.TestCase):
        'honda': 0.45,
        'hyundai': 0.65,
        'mazda': 0.1,
@@ -1086,10 +773,10 @@ index 16d415ef..d8531680 100644
  
      total_times = 0.0
 diff --git a/opendbc/car/torque_data/override.toml b/opendbc/car/torque_data/override.toml
-index 59bd9595..cf2ecf12 100644
+index f406ae64..f865291d 100644
 --- a/opendbc/car/torque_data/override.toml
 +++ b/opendbc/car/torque_data/override.toml
-@@ -22,6 +22,12 @@ legend = ["LAT_ACCEL_FACTOR", "MAX_LAT_ACCEL_MEASURED", "FRICTION"]
+@@ -25,6 +25,12 @@ legend = ["LAT_ACCEL_FACTOR", "MAX_LAT_ACCEL_MEASURED", "FRICTION"]
  "TESLA_MODEL_3" = [nan, 2.5, nan]
  "TESLA_MODEL_Y" = [nan, 2.5, nan]
  "TESLA_MODEL_X" = [nan, 2.5, nan]
@@ -1102,14 +789,6 @@ index 59bd9595..cf2ecf12 100644
  
  # Guess
  "VOLKSWAGEN_ID4_MK1" = [nan, 2.5, nan]
-@@ -80,6 +86,7 @@ legend = ["LAT_ACCEL_FACTOR", "MAX_LAT_ACCEL_MEASURED", "FRICTION"]
- "HYUNDAI_CUSTIN_1ST_GEN" = [2.5, 2.5, 0.1]
- "LEXUS_GS_F" = [2.5, 2.5, 0.08]
- "MG_5_EV" = [1.2, 2.5, 0.18]
-+"MG_ZS_EV" = [1.2, 2.5, 0.18]
- "HYUNDAI_STARIA_4TH_GEN" = [1.8, 2.0, 0.15]
- "GENESIS_GV70_ELECTRIFIED_1ST_GEN" = [1.9, 1.9, 0.09]
- "GENESIS_G80_2ND_GEN_FL" = [2.5819356441497803, 2.5, 0.11244568973779678]
 diff --git a/opendbc/dbc/generator/tesla/tesla_radar_bosch.py b/opendbc/dbc/generator/tesla/tesla_radar_bosch.py
 index b8445832..32a18f32 100755
 --- a/opendbc/dbc/generator/tesla/tesla_radar_bosch.py
@@ -1123,62 +802,6 @@ index b8445832..32a18f32 100755
   SG_ RADC_VerticalMisalignment : 0|8@1+ (1,0) [0|255] ""  Autopilot
   SG_ RADC_SCUTemperature : 8|8@1+ (1,-128) [-128|127] ""  Autopilot
   SG_ RADC_VMA_Plaus : 16|8@1+ (1,0) [0|255] ""  Autopilot
-diff --git a/opendbc/dbc/mg.dbc b/opendbc/dbc/mg.dbc
-index be875e46..30516ce4 100644
---- a/opendbc/dbc/mg.dbc
-+++ b/opendbc/dbc/mg.dbc
-@@ -213,28 +213,17 @@ BO_ 851 SCS_HSC2_FrP15: 8 SCSABS
-  SG_ VehSpdAvgNonDrvnVHSC2 : 39|1@0+ (1,0) [0|1] ""  FVCM
- 
- BO_ 1130 GW_HSC2_BCM_FrP04: 8 GW
-- SG_ BlinkerBulbLeft : 37|1@0+ (1,0) [0|1] ""  XXX
-- SG_ BlinkerBulbRight : 38|1@0+ (1,0) [0|1] ""  XXX
-- SG_ BlinkerLeft : 59|1@0+ (1,0) [0|1] ""  XXX
-- SG_ BlinkerRight : 60|1@0+ (1,0) [0|1] ""  XXX
-- SG_ BntOpenStsHSC2 : 47|2@0+ (1,0) [0|3] ""  FVCM
-  SG_ DipdBeamLghtOnHSC2 : 13|1@0+ (1,0) [0|1] ""  FVCM
-  SG_ DircnIndLampSwStsHSC2 : 3|2@0+ (1,0) [0|3] ""  FVCM
-- SG_ DrvrDoorOpenStsHSC2 : 1|2@0+ (1,0) [0|3] ""  FVCM
-  SG_ DspMeasSysHSC2 : 44|1@0+ (1,0) [0|1] ""  FVCM
-  SG_ FrtFogLghtOnHSC2 : 14|1@0+ (1,0) [0|1] ""  FVCM
-- SG_ FrtPsngDoorOpenStsHSC2 : 43|2@0+ (1,0) [0|3] ""  FVCM
-  SG_ FrtWiperParkPosAHSC2 : 52|1@0+ (1,0) [0|1] ""  FVCM
-  SG_ FrtWshrPumpAHSC2 : 55|1@0+ (1,0) [0|1] ""  FVCM
-- SG_ KeyDetIndxHSC2 : 51|3@0+ (1,0) [0|7] ""  FVCM
-  SG_ LDircnIndLghtFHSC2 : 10|1@0+ (1,0) [0|1] ""  FVCM
-  SG_ LDircnIOHSC2 : 11|1@0+ (1,0) [0|1] ""  FVCM
-- SG_ LdspcOpenStsHSC2 : 7|2@0+ (1,0) [0|3] ""  FVCM
-  SG_ MainBeamLghtOnHSC2 : 15|1@0+ (1,0) [0|1] ""  FVCM
-  SG_ RDircnIndLghtFHSC2 : 48|1@0+ (1,0) [0|1] ""  FVCM
-  SG_ RDircnIOHSC2 : 9|1@0+ (1,0) [0|1] ""  FVCM
-- SG_ RLDoorOpenStsHSC2 : 41|2@0+ (1,0) [0|3] ""  FVCM
-- SG_ RRDoorOpenStsHSC2 : 5|2@0+ (1,0) [0|3] ""  FVCM
-  SG_ RrFogLghtOnHSC2 : 8|1@0+ (1,0) [0|1] ""  FVCM
-  SG_ VehSideLghtStsHSC2 : 57|2@0+ (1,0) [0|3] ""  FVCM
- 
-@@ -308,10 +297,10 @@ VAL_ 851 VehSpdAvgNonDrvnVHSC2 1 "Invalid" 0 "Valid" ;
- VAL_ 1130 BntOpenStsHSC2 3 "Reserved" 2 "Bonnet Switch Disconnect" 1 "Bonnet Open" 0 "Bonnet Closed" ;
- VAL_ 1130 DipdBeamLghtOnHSC2 1 "True" 0 "False" ;
- VAL_ 1130 DircnIndLampSwStsHSC2 3 "reserve" 2 "Right on" 1 "Left on" 0 "off" ;
--VAL_ 1130 DrvrDoorOpenStsHSC2 3 "Driver Door Full Open" 2 "Driver Door Ajar" 1 "Driver Door Open" 0 "Driver Door Closed" ;
-+VAL_ 1130 DrvrDoorOpenStsHSC2 3 "Driver Door Full Open" 2 "Driver Door Ajar" 1 "Driver Door Open(For latch switch can't detect door ajar status)" 0 "Driver Door Closed" ;
- VAL_ 1130 DspMeasSysHSC2 1 "mph" 0 "kph" ;
- VAL_ 1130 FrtFogLghtOnHSC2 1 "True" 0 "False" ;
--VAL_ 1130 FrtPsngDoorOpenStsHSC2 3 "Front Passenger Door Full Open" 2 "Front Passenger Door Ajar" 1 "Front Passenger Door Open" 0 "Front Passenger Door Closed" ;
-+VAL_ 1130 FrtPsngDoorOpenStsHSC2 3 "Front Passenger Door Full Open" 2 "Front Passenger Door Ajar" 1 "Front Passenger Open(latch switch cann¡®t detect door ajar statu" 0 "Front Passenger Door Closed" ;
- VAL_ 1130 FrtWiperParkPosAHSC2 1 "True" 0 "False" ;
- VAL_ 1130 FrtWshrPumpAHSC2 1 "True" 0 "False" ;
- VAL_ 1130 KeyDetIndxHSC2 7 "error" 6 "key 6 is detected" 5 "key 5 is detected" 4 "key 4 is detected" 3 "key 3 is detected" 2 "key 2 is detected" 1 "key 1 is detected" 0 "non key is detected" ;
-@@ -321,7 +310,7 @@ VAL_ 1130 LdspcOpenStsHSC2 3 "Reserved" 2 "Reserved" 1 "Load Space Open" 0 "Load
- VAL_ 1130 MainBeamLghtOnHSC2 1 "True" 0 "False" ;
- VAL_ 1130 RDircnIndLghtFHSC2 1 "True" 0 "False" ;
- VAL_ 1130 RDircnIOHSC2 1 "True" 0 "False" ;
--VAL_ 1130 RLDoorOpenStsHSC2 3 "Rear Left Door Full Open" 2 "Rear Left Door Ajar" 1 "Rear Left Door Open" 0 "Rear Left Door Closed" ;
--VAL_ 1130 RRDoorOpenStsHSC2 3 "Rear Right Door Full Open" 2 "Rear Right Door Ajar" 1 "Rear Right Door Open" 0 "Rear Right Door Closed" ;
-+VAL_ 1130 RLDoorOpenStsHSC2 3 "Rear Left Door Full Open" 2 "Rear Left Door Ajar" 1 "Rear Left Door Open(latch switch cann't detect door ajar status" 0 "Rear Left Door Closed" ;
-+VAL_ 1130 RRDoorOpenStsHSC2 3 "Rear Right Door Full Open" 2 "Rear Right Door Ajar" 1 "Rear Right Door Open(latch switch cann't detect door ajar status" 0 "Rear Right Door Closed" ;
- VAL_ 1130 RrFogLghtOnHSC2 1 "True" 0 "False" ;
- VAL_ 1130 VehSideLghtStsHSC2 3 "All side light and license plate light on" 2 "Right side light on only" 1 "Left side light on only" 0 "No side light on " ;
 diff --git a/opendbc/dbc/tesla_can.dbc b/opendbc/dbc/tesla_can.dbc
 index 56624c3e..447231d5 100644
 --- a/opendbc/dbc/tesla_can.dbc
@@ -1375,190 +998,78 @@ index 00000000..40ac48cc
 +VAL_ 1160 DAS_steeringControlType 3 "EMERGENCY_LANE_KEEP" 2 "LANE_KEEP_ASSIST" 1 "ANGLE_CONTROL" 0 "NONE" ;
 \ No newline at end of file
 diff --git a/opendbc/safety/declarations.h b/opendbc/safety/declarations.h
-index 25a18ab3..270b09e0 100644
+index 26c1387b..7fd7833b 100644
 --- a/opendbc/safety/declarations.h
 +++ b/opendbc/safety/declarations.h
-@@ -35,6 +35,7 @@
- #define SAFETY_RIVIAN 33U
- #define SAFETY_VOLKSWAGEN_MEB 34U
+@@ -43,6 +43,7 @@
+ #define SAFETY_BYD 35U
  #define SAFETY_MG 38U
+ #endif
 +#define SAFETY_TESLA_LEGACY 39U
  
- #define GET_BIT(msg, b) ((bool)!!(((msg)->data[((b) / 8U)] >> ((b) % 8U)) & 0x1U))
  #define GET_FLAG(value, mask) (((value) & (mask)) == (mask))
-diff --git a/opendbc/safety/modes/mg.h b/opendbc/safety/modes/mg.h
-index a41bfb7a..01e19af4 100644
---- a/opendbc/safety/modes/mg.h
-+++ b/opendbc/safety/modes/mg.h
-@@ -2,36 +2,7 @@
  
- #include "opendbc/safety/declarations.h"
+@@ -379,6 +380,13 @@ typedef struct {
+   bool subaru_gen2;
+   bool subaru_pg_reversed_driver_torque;
  
--static uint8_t mg_crc_lut[256];
--
--static uint32_t mg_get_checksum(const CANPacket_t *msg) {
--  return msg->data[7];
--}
--
--static uint32_t mg_compute_checksum(const CANPacket_t *msg) {
--  uint8_t checksum = 0xFFU;
--  for (int i = 0; i < 7; i++) {
--    checksum ^= msg->data[i];
--    checksum = mg_crc_lut[checksum];
--  }
--  return checksum ^ 0xFFU;
--}
--
--static uint8_t mg_get_counter(const CANPacket_t *msg) {
--  uint8_t counter = 0U;
--  if (msg->addr == 0x23cU) {
--    counter = (msg->data[4] >> 4) & 0xFU;
--  } else if (msg->addr == 0x1ecU) {
--    counter = (msg->data[0] >> 4) & 0xFU;
--  } else if (msg->addr == 0x242U) {
--    counter = (msg->data[0] >> 3) & 0xFU;
--  } else if (msg->addr == 0x1b6U) {
--    counter = msg->data[6] & 0xFU;
--  } else {
--    // No counter for this message
--  }
--  return counter;
--}
-+static bool mg_zs_ev_brake = false;
++  bool tesla_external_panda;
++  bool tesla_hw1;
++  bool tesla_hw2;
++  bool tesla_hw3;
++  int tesla_legacy_chassis_bus;
++  int tesla_legacy_das_control_msg;
++  int tesla_legacy_di_torque1_msg;
+   bool tesla_longitudinal;
  
- static void mg_rx_hook(const CANPacket_t *msg) {
-   if (msg->bus == 0U)  {
-@@ -54,8 +25,14 @@ static void mg_rx_hook(const CANPacket_t *msg) {
-     }
- 
-     // Brake pressed
--    if (msg->addr == 0x1b6U) {
--      brake_pressed = GET_BIT(msg, 10U);
-+    if (mg_zs_ev_brake) {
-+      if (msg->addr == 0xafU) {
-+        brake_pressed = GET_BIT(msg, 31U);
-+      }
-+    } else {
-+      if (msg->addr == 0x1b6U) {
-+        brake_pressed = GET_BIT(msg, 10U);
-+      }
-     }
- 
-     // Cruise state
-@@ -71,8 +48,8 @@ static void mg_rx_hook(const CANPacket_t *msg) {
- static bool mg_tx_hook(const CANPacket_t *msg) {
-   const TorqueSteeringLimits MG_STEERING_LIMITS = {
-     .max_torque = 300,
--    .max_rate_up = 6,
--    .max_rate_down = 10,
-+    .max_rate_up = 10,
-+    .max_rate_down = 15,
-     .max_rt_delta = 125,
-     .driver_torque_multiplier = 2,
-     .driver_torque_allowance = 100,
-@@ -98,31 +75,24 @@ static bool mg_tx_hook(const CANPacket_t *msg) {
- }
- 
- static safety_config mg_init(uint16_t param) {
--  SAFETY_UNUSED(param);
--
--  gen_crc_lookup_table_8(0x1DU, mg_crc_lut);
--
-   static const CanMsg MG_TX_MSGS[] = {{0x1fd, 0, 8, .check_relay = true}};
- 
-   static RxCheck mg_rx_checks[] = {
--    {.msg = {{0x23c, 0, 8, .frequency = 50U,  .ignore_checksum = true, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // SCS_HSC2_FrP19 (speed)
--    {.msg = {{0xaf,  0, 8, .frequency = 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // GW_HSC2_HCU_FrP00 (gas pedal)
--    {.msg = {{0x1ec, 0, 8, .frequency = 50U,  .ignore_checksum = true, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // EPS_HSC2_FrP03 (driver torque)
--    {.msg = {{0x242, 0, 8, .frequency = 50U,  .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // RADAR_HSC2_FrP00 (cruise state)
--    {.msg = {{0x1b6, 0, 8, .frequency = 50U,  .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // EHBS_HSC2_FrP00 (brake pedal)
-+    {.msg = {{0x23c, 0, 8, .frequency = 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // SCS_HSC2_FrP19 (speed)
-+    {.msg = {{0xaf, 0, 8, .frequency = 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // GW_HSC2_HCU_FrP00 (gas pedal)
-+    {.msg = {{0x1b6, 0, 8, .frequency = 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // EHBS_HSC2_FrP00 (brake pedal)
-+    {.msg = {{0x1ec, 0, 8, .frequency = 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // EPS_HSC2_FrP03 (driver torque)
-+    {.msg = {{0x242, 0, 8, .frequency = 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // RADAR_HSC2_FrP00 (cruise state)
-   };
- 
--  safety_config ret;
--  SET_RX_CHECKS(mg_rx_checks, ret);
--  SET_TX_MSGS(MG_TX_MSGS, ret);
--  return ret;
-+  const uint16_t MG_PARAM_ALT_BRAKE = 2;
-+  mg_zs_ev_brake = GET_FLAG(param, MG_PARAM_ALT_BRAKE);
-+
-+  return BUILD_SAFETY_CFG(mg_rx_checks, MG_TX_MSGS);
- }
- 
- const safety_hooks mg_hooks = {
-   .init = mg_init,
-   .rx = mg_rx_hook,
-   .tx = mg_tx_hook,
--  .get_checksum = mg_get_checksum,
--  .compute_checksum = mg_compute_checksum,
--  .get_counter = mg_get_counter,
- };
+   bool toyota_secoc;
 diff --git a/opendbc/safety/modes/tesla_legacy.h b/opendbc/safety/modes/tesla_legacy.h
 new file mode 100644
-index 00000000..7668f9b7
+index 00000000..dc1c1a7b
 --- /dev/null
 +++ b/opendbc/safety/modes/tesla_legacy.h
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,276 @@
 +#pragma once
 +
 +#include "opendbc/safety/declarations.h"
-+
-+static bool tesla_external_panda = false;
-+static bool tesla_hw1 = false;
-+static bool tesla_hw2 = false;
-+static bool tesla_hw3 = false;
-+
-+static int chassis_bus = 0U;
-+static int das_control_msg = 0x2bfU;
-+static int di_torque1_msg = 0x106U;
-+
-+static bool tesla_legacy_stock_aeb = false;
-+
 +// Only rising edges while controls are not allowed are considered for these systems:
 +// TODO: Only LKAS (non-emergency) is currently supported since we've only seen it
-+static bool tesla_legacy_stock_lkas = false;
-+static bool tesla_legacy_stock_lkas_prev = false;
-+
 +static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
 +
 +  // Steering angle: (0.1 * val) - 819.2 in deg.
-+  if (!tesla_external_panda && (msg->bus == 0U) && (msg->addr == 0x370U)) {
++  if (!safety_setup.tesla_external_panda && (msg->bus == 0U) && (msg->addr == 0x370U)) {
 +    // Store it 1/10 deg to match steering request
 +    const int angle_meas_new = (((msg->data[4] & 0x3FU) << 8) | msg->data[5]) - 8192U;
-+    update_sample(&angle_meas, angle_meas_new);
++    update_sample(&safety.angle_meas, angle_meas_new);
 +
 +    const int hands_on_level = msg->data[4] >> 6;  // handsOnLevel
 +    const int eac_status = msg->data[6] >> 5;      // eacStatus
 +    const int eac_error_code = msg->data[2] >> 4;  // eacErrorCode
 +
 +    // Disengage on normal user override, or if high angle rate fault from user overriding extremely quickly
-+    steering_disengage = (hands_on_level >= 3) || ((eac_status == 0) && (eac_error_code == 9));
++    safety.steering_disengage = (hands_on_level >= 3) || ((eac_status == 0) && (eac_error_code == 9));
 +  }
 +
 +  // Vehicle speed (ESP_B: ESP_vehicleSpeed)
-+  if ((!tesla_external_panda) && (msg->bus == chassis_bus) && (msg->addr == 0x155U)) {
++  if ((!safety_setup.tesla_external_panda) && (msg->bus == safety_setup.tesla_legacy_chassis_bus) && (msg->addr == 0x155U)) {
 +    // Vehicle speed: (0.01 * val) * KPH_TO_MS
 +    float speed = ((msg->data[6] | (msg->data[5] << 8)) * 0.01) * KPH_TO_MS;
 +    UPDATE_VEHICLE_SPEED(speed);
 +  }
 +
 +  // Gas pressed
-+  if ((tesla_external_panda || tesla_hw1) && (msg->bus == 0U) && (msg->addr == di_torque1_msg)) {
-+    gas_pressed = msg->data[6] != 0U;
++  if ((safety_setup.tesla_external_panda || safety_setup.tesla_hw1) && (msg->bus == 0U) && (msg->addr == safety_setup.tesla_legacy_di_torque1_msg)) {
++    safety.gas_pressed = msg->data[6] != 0U;
 +  }
 +
-+  if (((tesla_external_panda) && (msg->bus == 0U) && (msg->addr == 0x1f8U)) ||
-+     ((!tesla_external_panda) && (msg->bus == chassis_bus) && (msg->addr == 0x20aU))) {
-+    brake_pressed = (((msg->data[0] & 0x0CU) >> 2) != 1U);
++  if (((safety_setup.tesla_external_panda) && (msg->bus == 0U) && (msg->addr == 0x1f8U)) ||
++     ((!safety_setup.tesla_external_panda) && (msg->bus == safety_setup.tesla_legacy_chassis_bus) && (msg->addr == 0x20aU))) {
++    safety.brake_pressed = (((msg->data[0] & 0x0CU) >> 2) != 1U);
 +  }
 +
 +  // Cruise
-+  if (((tesla_external_panda) && (msg->bus == 0U) && (msg->addr == 0x256U)) ||
-+     ((!tesla_external_panda) && (msg->bus == chassis_bus) && (msg->addr == 0x368U))) {
++  if (((safety_setup.tesla_external_panda) && (msg->bus == 0U) && (msg->addr == 0x256U)) ||
++     ((!safety_setup.tesla_external_panda) && (msg->bus == safety_setup.tesla_legacy_chassis_bus) && (msg->addr == 0x368U))) {
 +      // Cruise state
 +      int cruise_state = (msg->data[1] >> 4) & 0x07U;
 +      bool cruise_engaged = (cruise_state == 2) ||  // ENABLED
@@ -1566,30 +1077,30 @@ index 00000000..7668f9b7
 +                            (cruise_state == 4) ||  // OVERRIDE
 +                            (cruise_state == 6) ||  // PRE_FAULT
 +                            (cruise_state == 7);    // PRE_CANCEL
-+      vehicle_moving = cruise_state != 3; // STANDSTILL
++      safety.vehicle_moving = cruise_state != 3; // STANDSTILL
 +      pcm_cruise_check(cruise_engaged);
 +   }
 +
 +  if (msg->bus == 2U) {
 +    // DAS_control
-+    if ((tesla_external_panda || tesla_hw1) && msg->addr == das_control_msg) {
++    if ((safety_setup.tesla_external_panda || safety_setup.tesla_hw1) && msg->addr == safety_setup.tesla_legacy_das_control_msg) {
 +      // "AEB_ACTIVE"
-+      tesla_legacy_stock_aeb = (msg->data[2] & 0x03U) == 1U;
++      safety.tesla_stock_aeb = (msg->data[2] & 0x03U) == 1U;
 +    }
 +
 +    // DAS_steeringControl
-+    if (!tesla_external_panda && msg->addr == 0x488U) {
++    if (!safety_setup.tesla_external_panda && msg->addr == 0x488U) {
 +      int steering_control_type = msg->data[2] >> 6;
 +      bool tesla_legacy_stock_lkas_now = steering_control_type == 2;  // "LANE_KEEP_ASSIST"
 +
 +      // Only consider rising edges while controls are not allowed
-+      if (tesla_legacy_stock_lkas_now && !tesla_legacy_stock_lkas_prev && !controls_allowed) {
-+        tesla_legacy_stock_lkas = true;
++      if (tesla_legacy_stock_lkas_now && !safety.tesla_stock_lkas_prev && !safety.controls_allowed) {
++        safety.tesla_stock_lkas = true;
 +      }
 +      if (!tesla_legacy_stock_lkas_now) {
-+        tesla_legacy_stock_lkas = false;
++        safety.tesla_stock_lkas = false;
 +      }
-+      tesla_legacy_stock_lkas_prev = tesla_legacy_stock_lkas_now;
++      safety.tesla_stock_lkas_prev = tesla_legacy_stock_lkas_now;
 +    }
 +  }
 +}
@@ -1619,7 +1130,7 @@ index 00000000..7668f9b7
 +  bool violation = false;
 +
 +  // Steering control: (0.1 * val) - 1638.35 in deg.
-+  if (!tesla_external_panda && (msg->addr == 0x488U)) {
++  if (!safety_setup.tesla_external_panda && (msg->addr == 0x488U)) {
 +    // We use 1/10 deg as a unit here
 +    int raw_angle_can = ((msg->data[0] & 0x7FU) << 8) | msg->data[1];
 +    int desired_angle = raw_angle_can - 16384;
@@ -1636,14 +1147,14 @@ index 00000000..7668f9b7
 +      violation = true;
 +    }
 +
-+    if (tesla_legacy_stock_lkas) {
++    if (safety.tesla_stock_lkas) {
 +      // Don't allow any steering commands when stock LKAS is active
 +      violation = true;
 +    }
 +  }
 +
 +  // DAS_control: longitudinal control message
-+  if ((tesla_external_panda || tesla_hw1) && (msg->addr == das_control_msg)) {
++  if ((safety_setup.tesla_external_panda || safety_setup.tesla_hw1) && (msg->addr == safety_setup.tesla_legacy_das_control_msg)) {
 +    // No AEB events may be sent by openpilot
 +    int aeb_event = msg->data[2] & 0x03U;
 +    if (aeb_event != 0) {
@@ -1651,7 +1162,7 @@ index 00000000..7668f9b7
 +    }
 +
 +    // Don't send long/cancel messages when the stock AEB system is active
-+    if (tesla_legacy_stock_aeb) {
++    if (safety.tesla_stock_aeb) {
 +      violation = true;
 +    }
 +
@@ -1680,17 +1191,17 @@ index 00000000..7668f9b7
 +
 +  if (bus_num == 2) {
 +    // APS_eacMonitor
-+    if (!tesla_external_panda && !tesla_hw1 && (addr == 0x27dU)) {
++    if (!safety_setup.tesla_external_panda && !safety_setup.tesla_hw1 && (addr == 0x27dU)) {
 +      block_msg = true;
 +    }
 +
 +    // DAS_steeringControl
-+    if (!tesla_external_panda && (addr == 0x488U) && !tesla_legacy_stock_lkas) {
++    if (!safety_setup.tesla_external_panda && (addr == 0x488U) && !safety.tesla_stock_lkas) {
 +      block_msg = true;
 +    }
 +
 +    // DAS_control
-+    if ((tesla_external_panda || tesla_hw1) && (addr == das_control_msg) && !tesla_legacy_stock_aeb) {
++    if ((safety_setup.tesla_external_panda || safety_setup.tesla_hw1) && (addr == safety_setup.tesla_legacy_das_control_msg) && !safety.tesla_stock_aeb) {
 +      block_msg = true;
 +    }
 +  }
@@ -1705,20 +1216,20 @@ index 00000000..7668f9b7
 +  const int TESLA_FLAG_HW3 = 32;
 +
 +  // Extract flags
-+  tesla_external_panda = GET_FLAG(param, TESLA_FLAG_EXTERNAL_PANDA);
-+  tesla_hw1 = GET_FLAG(param, TESLA_FLAG_HW1);
-+  tesla_hw2 = GET_FLAG(param, TESLA_FLAG_HW2);
-+  tesla_hw3 = GET_FLAG(param, TESLA_FLAG_HW3);
++  safety_setup.tesla_external_panda = GET_FLAG(param, TESLA_FLAG_EXTERNAL_PANDA);
++  safety_setup.tesla_hw1 = GET_FLAG(param, TESLA_FLAG_HW1);
++  safety_setup.tesla_hw2 = GET_FLAG(param, TESLA_FLAG_HW2);
++  safety_setup.tesla_hw3 = GET_FLAG(param, TESLA_FLAG_HW3);
 +
 +  // Initialize state variables
-+  tesla_legacy_stock_aeb = false;
-+  tesla_legacy_stock_lkas = false;
-+  tesla_legacy_stock_lkas_prev = false;
-+  chassis_bus = 0U;
-+  di_torque1_msg = 0x106U;
++  safety.tesla_stock_aeb = false;
++  safety.tesla_stock_lkas = false;
++  safety.tesla_stock_lkas_prev = false;
++  safety_setup.tesla_legacy_chassis_bus = 0U;
++  safety_setup.tesla_legacy_di_torque1_msg = 0x106U;
 +
 +  // Set DAS control message address
-+  das_control_msg = tesla_external_panda ? 0x2bfU : 0x2b9U;
++  safety_setup.tesla_legacy_das_control_msg = safety_setup.tesla_external_panda ? 0x2bfU : 0x2b9U;
 +
 +  // Define message arrays (keeping them as is)
 +  static const CanMsg TESLA_TX_LEGACY_MSGS[] = {
@@ -1736,14 +1247,14 @@ index 00000000..7668f9b7
 +  };
 +
 +  // Define RX check arrays (keeping them as is)
-+  static RxCheck tesla_legacy_pt_rx_checks[] = {
++  static const RxCheck tesla_legacy_pt_rx_checks[] = {
 +    {.msg = {{0x106, 0, 8, 100U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},  // DI_torque1
 +    {.msg = {{0x1f8, 0, 8, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // BrakeMessage
 +    {.msg = {{0x2bf, 2, 8, 25U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DAS_control
 +    {.msg = {{0x256, 0, 8, 10U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DI_state
 +  };
 +
-+  static RxCheck tesla_legacy_hw1_rx_checks[] = {
++  static const RxCheck tesla_legacy_hw1_rx_checks[] = {
 +    {.msg = {{0x108, 0, 8, 100U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},  // DI_torque1
 +    {.msg = {{0x2b9, 2, 8, 25U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DAS_control
 +    {.msg = {{0x370, 0, 8, 25U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // EPAS_sysStatus (25hz)
@@ -1753,7 +1264,7 @@ index 00000000..7668f9b7
 +    {.msg = {{0x488, 2, 4, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DAS_steeringControl
 +  };
 +
-+  static RxCheck tesla_legacy_hw2_rx_checks[] = {
++  static const RxCheck tesla_legacy_hw2_rx_checks[] = {
 +    {.msg = {{0x370, 0, 8, 25U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // EPAS_sysStatus (25hz)
 +    {.msg = {{0x155, 0, 8, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // ESP_private1
 +    {.msg = {{0x20a, 0, 8, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // BrakeMessage
@@ -1761,7 +1272,7 @@ index 00000000..7668f9b7
 +    {.msg = {{0x488, 2, 4, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DAS_steeringControl
 +  };
 +
-+  static RxCheck tesla_legacy_hw3_rx_checks[] = {
++  static const RxCheck tesla_legacy_hw3_rx_checks[] = {
 +    {.msg = {{0x370, 0, 8, 100U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // EPAS_sysStatus (100hz)
 +    {.msg = {{0x155, 1, 8, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // ESP_private1
 +    {.msg = {{0x20a, 1, 8, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // BrakeMessage
@@ -1770,17 +1281,17 @@ index 00000000..7668f9b7
 +  };
 +
 +  // Determine configuration based on hardware type
-+  if (tesla_external_panda && (tesla_hw3 || tesla_hw2)) {
++  if (safety_setup.tesla_external_panda && (safety_setup.tesla_hw3 || safety_setup.tesla_hw2)) {
 +    return BUILD_SAFETY_CFG(tesla_legacy_pt_rx_checks, TESLA_LEGACY_PT_MSGS);
 +  }
 +
-+  if (tesla_hw3) {
-+    chassis_bus = 1U;
++  if (safety_setup.tesla_hw3) {
++    safety_setup.tesla_legacy_chassis_bus = 1U;
 +    return BUILD_SAFETY_CFG(tesla_legacy_hw3_rx_checks, TESLA_TX_LEGACY_MSGS);
 +  }
 +
-+  if (tesla_hw1) {
-+    di_torque1_msg = 0x108U;
++  if (safety_setup.tesla_hw1) {
++    safety_setup.tesla_legacy_di_torque1_msg = 0x108U;
 +    return BUILD_SAFETY_CFG(tesla_legacy_hw1_rx_checks, TESLA_TX_LEGACY_HW1_MSGS);
 +  }
 +
@@ -1788,17 +1299,17 @@ index 00000000..7668f9b7
 +  return BUILD_SAFETY_CFG(tesla_legacy_hw2_rx_checks, TESLA_TX_LEGACY_MSGS);
 +}
 +
-+const safety_hooks tesla_legacy_hooks = {
++static const safety_hooks tesla_legacy_hooks = {
 +  .init = tesla_legacy_init,
 +  .rx = tesla_legacy_rx_hook,
 +  .tx = tesla_legacy_tx_hook,
 +  .fwd = tesla_legacy_fwd_hook,
 +};
 diff --git a/opendbc/safety/safety.h b/opendbc/safety/safety.h
-index 4e471098..ccd5cbcb 100644
+index 0a642375..2f6c8279 100644
 --- a/opendbc/safety/safety.h
 +++ b/opendbc/safety/safety.h
-@@ -11,6 +11,7 @@
+@@ -14,6 +14,7 @@
  #include "opendbc/safety/modes/honda.h"
  #include "opendbc/safety/modes/toyota.h"
  #include "opendbc/safety/modes/tesla.h"
@@ -1806,109 +1317,17 @@ index 4e471098..ccd5cbcb 100644
  #include "opendbc/safety/modes/gm.h"
  #include "opendbc/safety/modes/ford.h"
  #include "opendbc/safety/modes/hyundai.h"
-@@ -414,6 +415,8 @@ int set_safety_hooks(uint16_t mode, uint16_t param) {
-     {SAFETY_FORD, &ford_hooks},
-     {SAFETY_RIVIAN, &rivian_hooks},
-     {SAFETY_TESLA, &tesla_hooks},
-+    {SAFETY_MG, &mg_hooks},
-+    {SAFETY_TESLA_LEGACY, &tesla_legacy_hooks},
-     {SAFETY_HYUNDAI_CANFD, &hyundai_canfd_hooks},
+@@ -353,6 +354,7 @@ static const safety_hook_config safety_hook_registry[] = {
+   {SAFETY_BODY, &body_hooks},
+   {SAFETY_FORD, &ford_hooks},
+   {SAFETY_RIVIAN, &rivian_hooks},
++  {SAFETY_TESLA_LEGACY, &tesla_legacy_hooks},
+   {SAFETY_TESLA, &tesla_hooks},
+   {SAFETY_HYUNDAI_CANFD, &hyundai_canfd_hooks},
  #ifdef ALLOW_DEBUG
-     {SAFETY_MG, &mg_hooks},
-diff --git a/opendbc/safety/tests/test_mg.py b/opendbc/safety/tests/test_mg.py
-index 06b85e01..93e15138 100755
---- a/opendbc/safety/tests/test_mg.py
-+++ b/opendbc/safety/tests/test_mg.py
-@@ -7,29 +7,14 @@ import opendbc.safety.tests.common as common
- from opendbc.safety.tests.common import CANPackerSafety
- 
- 
--def checksum(msg):
--  addr, dat, bus = msg
--  ret = bytearray(dat)
--
--  if addr in (0x1b6, 0x242):
--    crc = 0xFF
--    for byte in ret[:-1]:
--      crc ^= byte
--      for _ in range(8):
--        crc = ((crc << 1) ^ 0x1D) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
--    ret[-1] = crc ^ 0xFF
--
--  return addr, ret, bus
--
--
- class TestMGSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafetyTest):
- 
-   TX_MSGS = [[0x1fd, 0], ]
-   RELAY_MALFUNCTION_ADDRS = {0: (0x1fd,)}
-   FWD_BLACKLISTED_ADDRS = {2: [0x1fd,]}
- 
--  MAX_RATE_UP = 6
--  MAX_RATE_DOWN = 10
-+  MAX_RATE_UP = 10
-+  MAX_RATE_DOWN = 15
-   MAX_TORQUE_LOOKUP = [0], [300]
-   MAX_RT_DELTA = 125
- 
-@@ -41,36 +26,42 @@ class TestMGSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafetyTest):
-     self.safety = libsafety_py.libsafety
-     self.safety.set_safety_hooks(CarParams.SafetyModel.mg, 0)
-     self.safety.init_tests()
--    self.counters = {addr: 0 for addr in (0x1b6, 0x1ec, 0x23c, 0x242)}
--
--  def _counter(self, addr):
--    counter = self.counters[addr]
--    self.counters[addr] = (counter + 1) % 16
--    return counter
- 
-   def _torque_cmd_msg(self, torque, steer_req=1):
-     values = {"LKAReqToqHSC2": torque, "LKAReqToqStsHSC2": steer_req}
-     return self.packer.make_can_msg_safety("FVCM_HSC2_FrP03", 0, values)
- 
-   def _speed_msg(self, speed):
--    values = {"VehSpdAvgHSC2": speed * 3.6, "VehSpdAvgAlvRCHSC2": self._counter(0x23c)}
-+    values = {"VehSpdAvgHSC2": speed * 3.6}
-     return self.packer.make_can_msg_safety("SCS_HSC2_FrP19", 0, values)
- 
-   def _torque_driver_msg(self, torque):
--    values = {"DrvrStrgDlvrdToqHSC2": torque * 0.01, "ChLKAAlvRCHSC2": self._counter(0x1ec)}
-+    values = {"DrvrStrgDlvrdToqHSC2": torque * 0.01}
-     return self.packer.make_can_msg_safety("EPS_HSC2_FrP03", 0, values)
- 
-   def _user_brake_msg(self, brake):
--    values = {"BrkPdlAppdHSC2": 1 if brake else 0, "BrkPdlAppdRCHSC2": self._counter(0x1b6)}
--    return self.packer.make_can_msg_safety("EHBS_HSC2_FrP00", 0, values, fix_checksum=checksum)
-+    values = {"BrkPdlAppdHSC2": 1 if brake else 0}
-+    return self.packer.make_can_msg_safety("EHBS_HSC2_FrP00", 0, values)
- 
-   def _user_gas_msg(self, gas):
-     values = {"EPTAccelActuPosHSC2": 100 if gas else 0}
-     return self.packer.make_can_msg_safety("GW_HSC2_HCU_FrP00", 0, values)
- 
-   def _pcm_status_msg(self, enable):
--    values = {"ACCSysSts_RadarHSC2": 2 if enable else 1, "ACCSysAlvRlngCtr_SCSHSC2": self._counter(0x242)}
--    return self.packer.make_can_msg_safety("RADAR_HSC2_FrP00", 0, values, fix_checksum=checksum)
-+    values = {"ACCSysSts_RadarHSC2": 2 if enable else 1}
-+    return self.packer.make_can_msg_safety("RADAR_HSC2_FrP00", 0, values)
-+
-+
-+class TestMGAltBrakeSafety(TestMGSafety):
-+  def setUp(self):
-+    self.packer = CANPackerSafety("mg")
-+    self.safety = libsafety_py.libsafety
-+    self.safety.set_safety_hooks(CarParams.SafetyModel.mg, 2)
-+    self.safety.init_tests()
-+
-+  def _user_brake_msg(self, brake):
-+    values = {"EPTBrkPdlDscrtInptStsHSC2": 1 if brake else 0}
-+    return self.packer.make_can_msg_safety("GW_HSC2_HCU_FrP00", 0, values)
- 
- 
- if __name__ == "__main__":
 diff --git a/opendbc/safety/tests/test_tesla_hw1.py b/opendbc/safety/tests/test_tesla_hw1.py
 new file mode 100755
-index 00000000..2a520453
+index 00000000..db09c565
 --- /dev/null
 +++ b/opendbc/safety/tests/test_tesla_hw1.py
 @@ -0,0 +1,312 @@
@@ -1945,7 +1364,7 @@ index 00000000..2a520453
 +  TX_MSGS = [[MSG_DAS_steeringControl, 0], [MSG_DAS_Control_HW1, 0]]
 +
 +  STANDSTILL_THRESHOLD = 0.1
-+  GAS_PRESSED_THRESHOLD = 3
++  GAS_PRESSED_THRESHOLD = 0
 +  LONGITUDINAL = True
 +
 +  # Angle control limits
@@ -2226,10 +1645,10 @@ index 00000000..2a520453
 +  unittest.main()
 diff --git a/opendbc/safety/tests/test_tesla_hw23.py b/opendbc/safety/tests/test_tesla_hw23.py
 new file mode 100755
-index 00000000..c1df2fbe
+index 00000000..aba3c249
 --- /dev/null
 +++ b/opendbc/safety/tests/test_tesla_hw23.py
-@@ -0,0 +1,391 @@
+@@ -0,0 +1,398 @@
 +#!/usr/bin/env python3
 +import unittest
 +import numpy as np
@@ -2259,7 +1678,7 @@ index 00000000..c1df2fbe
 +  """Base class for Tesla Legacy lateral (steering) control tests"""
 +
 +  STANDSTILL_THRESHOLD = 0.1
-+  GAS_PRESSED_THRESHOLD = 3
++  GAS_PRESSED_THRESHOLD = 0
 +
 +  # Angle control limits
 +  STEER_ANGLE_MAX = 360  # deg
@@ -2288,6 +1707,7 @@ index 00000000..c1df2fbe
 +
 +    # Tesla Legacy uses tesla_can DBC
 +    self.packer = CANPackerSafety("tesla_can")
++    self.party_packer = self.packer
 +    self.packer_chassis = CANPackerSafety("tesla_can")
 +    self.packer_powertrain = CANPackerSafety("tesla_powertrain")
 +
@@ -2298,7 +1718,7 @@ index 00000000..c1df2fbe
 +    if increment_timer:
 +      self.safety.set_timer(self.cnt_angle_cmd * int(1e6 / self.LATERAL_FREQUENCY))
 +      self.__class__.cnt_angle_cmd += 1
-+    return self.packer.make_can_msg_safety("DAS_steeringControl", bus, values)
++    return self.party_packer.make_can_msg_safety("DAS_steeringControl", bus, values)
 +
 +  def _angle_meas_msg(self, angle: float, hands_on_level: int = 0, eac_status: int = 1, eac_error_code: int = 0):
 +    # Legacy uses EPAS_sysStatus message with EPAS_* signals (not EPAS3S_*)
@@ -2308,7 +1728,7 @@ index 00000000..c1df2fbe
 +      "EPAS_eacStatus": eac_status,
 +      "EPAS_eacErrorCode": eac_error_code
 +    }
-+    return self.packer.make_can_msg_safety("EPAS_sysStatus", 0, values)
++    return self.party_packer.make_can_msg_safety("EPAS_sysStatus", 0, values)
 +
 +  def _user_brake_msg(self, brake):
 +    values = {"driverBrakeStatus": 2 if brake else 1}
@@ -2396,6 +1816,12 @@ index 00000000..c1df2fbe
 +  # These tests are only relevant for longitudinal control (external panda).
 +  #########################################################################
 +
++  def test_gas_pressed_bits(self):
++    # The external powertrain panda monitors the accelerator.
++    for value in (0, 1, 100):
++      self.assertTrue(self._rx(self._user_gas_msg(value)))
++      self.assertFalse(self.safety.get_gas_pressed_prev())
++
 +  def test_prev_gas(self):
 +    pass
 +
@@ -2471,7 +1897,7 @@ index 00000000..c1df2fbe
 +  """Base class for Tesla Legacy longitudinal (acceleration) control tests"""
 +
 +  STANDSTILL_THRESHOLD = 0.1
-+  GAS_PRESSED_THRESHOLD = 3
++  GAS_PRESSED_THRESHOLD = 0
 +
 +  # Long control limits
 +  MAX_ACCEL = 2.0
@@ -2590,7 +2016,7 @@ index 00000000..c1df2fbe
 +    self.safety.set_safety_hooks(CarParams.SafetyModel.teslaLegacy, int(TeslaSafetyFlags.FLAG_HW3))
 +    self.safety.init_tests()
 +
-+    self.packer = CANPackerSafety("tesla_raven_party")
++    self.party_packer = CANPackerSafety("tesla_raven_party")
 +
 +# Longitudinal control tests (external panda configurations)
 +class TestTeslaHW2ExternalPandaSafety(TeslaLegacyLongitudinalBase):
@@ -2623,3 +2049,4 @@ index 00000000..c1df2fbe
 +  unittest.main()
 -- 
 2.43.0
+
