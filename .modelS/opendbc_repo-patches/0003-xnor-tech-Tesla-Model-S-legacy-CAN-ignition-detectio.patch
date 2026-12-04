@@ -1,44 +1,52 @@
-From 105833e93771df214aaa16a2eabc322a4049b47c Mon Sep 17 00:00:00 2001
-From: lukasloetkolben <61192133+lukasloetkolben@users.noreply.github.com>
-Date: Sat, 11 Apr 2026 11:43:55 +0200
-Subject: [PATCH 3/3] xnor-tech: Tesla Model S legacy CAN ignition detection
+From 4efda06cc1a38f610213238706d9d34c98f75471 Mon Sep 17 00:00:00 2001
+From: Robbe Derks <robbe.derks@gmail.com>
+Date: Fri, 4 Dec 2026 17:56:51 +0100
+Subject: [PATCH] Tesla legacy: detect ignition from consecutive GTW_status
+ frames
 
-Add Tesla Model S (legacy, pre-Raven) ignition detection via GTW_status
-(0x348). Ignition tracks msg->data[0] bit 0, gated on the GTW rolling
-counter (data[6] low nibble) to reject bus noise.
-
-Upstream moved ignition_can_hook() from panda into
-opendbc/safety/ignition.h (#2396); the Model S legacy hook lives here
-now. VW MEB detection (also previously carried in the panda patch) is
-already upstream in this file, so it is no longer carried by the fork.
 ---
- opendbc/safety/ignition.h | 13 +++++++++++++
- 1 file changed, 13 insertions(+)
+ opendbc/safety/ignition.h | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
 
 diff --git a/opendbc/safety/ignition.h b/opendbc/safety/ignition.h
-index ae00c729..c8ff3fb6 100644
+index 7f502151..f565dd5d 100644
 --- a/opendbc/safety/ignition.h
 +++ b/opendbc/safety/ignition.h
-@@ -68,6 +68,19 @@ void ignition_can_hook(const CANPacket_t *msg) {
-     }
+@@ -21,6 +21,7 @@ uint32_t ignition_can_cnt = 0U;
+ 
+ // previous message counter per ignition message, IGNITION_NO_COUNTER if none was seen yet
+ static uint8_t prev_counter_rivian = IGNITION_NO_COUNTER;
++static uint8_t prev_counter_tesla_legacy[2] = {IGNITION_NO_COUNTER, IGNITION_NO_COUNTER};
+ static uint8_t prev_counter_tesla = IGNITION_NO_COUNTER;
+ static uint8_t prev_counter_vw_meb = IGNITION_NO_COUNTER;
+ static uint8_t prev_counter_psa[3] = {IGNITION_NO_COUNTER, IGNITION_NO_COUNTER, IGNITION_NO_COUNTER};
+@@ -29,6 +30,8 @@ void ignition_can_reset(void) {
+   ignition_can = false;
+   ignition_can_cnt = 0U;
+   prev_counter_rivian = IGNITION_NO_COUNTER;
++  prev_counter_tesla_legacy[0] = IGNITION_NO_COUNTER;
++  prev_counter_tesla_legacy[1] = IGNITION_NO_COUNTER;
+   prev_counter_tesla = IGNITION_NO_COUNTER;
+   prev_counter_vw_meb = IGNITION_NO_COUNTER;
+   for (int i = 0; i < 3; i++) {
+@@ -71,6 +74,17 @@ void ignition_can_hook(const CANPacket_t *msg) {
+     prev_counter_tesla = counter;
    }
  
-+  // Tesla Model S (legacy) exception
-+  if (((msg->bus == 0U) || (msg->bus == 1U)) && (msg->addr == 0x348U) && (GET_LEN(msg) == 8)) {
-+    int counter = msg->data[6] & 0xFU;
-+
-+    static int prev_counter_tesla_legacy = -1;
-+    if ((counter == ((prev_counter_tesla_legacy + 1) % 16)) && (prev_counter_tesla_legacy != -1)) {
-+      // GTW_status
-+      ignition_can = (msg->data[0] & 0x1U) != 0U;
++  // Legacy Tesla Model S/X GTW_status can appear on either chassis bus.
++  if (msg_matches(msg, 0x348U, 0U, 8U) || msg_matches(msg, 0x348U, 1U, 8U)) {
++    uint8_t counter = msg->data[6] & 0xFU;
++    uint8_t prev = prev_counter_tesla_legacy[msg->bus];
++    if ((prev != IGNITION_NO_COUNTER) && (counter == ((prev + 1U) % 16U))) {
++      ignition_can = GET_BIT(msg, 0U);
 +      ignition_can_cnt = 0U;
 +    }
-+    prev_counter_tesla_legacy = counter;
++    prev_counter_tesla_legacy[msg->bus] = counter;
 +  }
 +
-   // TODO: this is too loose, Teslas have 0x222
-   // body v2 exception
-   // if (((msg->bus == 0U) || (msg->bus == 2U)) && (msg->addr == 0x222U)) {
+   // Mazda exception
+   if (msg_matches(msg, 0x9EU, 0U, 8U)) {
+     ignition_can = (msg->data[0] >> 5) == 0x6U;
 -- 
 2.43.0
 
