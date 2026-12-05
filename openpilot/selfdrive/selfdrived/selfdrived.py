@@ -474,6 +474,16 @@ class SelfdriveD:
         self.params.put('LongitudinalPersonality', self.personality)
         self.events.add(EventName.personalityChanged)
 
+      # Cars with an absolute following distance selector: positions 1 to 3 select aggressive, standard and relaxed
+      distance_setting = CS.cruiseState.distanceSetting
+      distance_setting_prev = self.CS_prev.cruiseState.distanceSetting
+      if CS.canValid and self.CS_prev.canValid and distance_setting > 0 and distance_setting_prev > 0 and distance_setting != distance_setting_prev:
+        personality = min(distance_setting, 3) - 1
+        if personality != self.personality:
+          self.personality = personality
+          self.params.put('LongitudinalPersonality', self.personality)
+          self.events.add(EventName.personalityChanged)
+
   def data_sample(self):
     _car_state = messaging.recv_one(self.car_state_sock)
     CS = _car_state.carState if _car_state else self.CS_prev
