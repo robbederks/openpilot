@@ -1,0 +1,46 @@
+From 0e2f77d625ccbc17b8bc77d8121fa45f656998a0 Mon Sep 17 00:00:00 2001
+From: Robbe Derks <robbe.derks@gmail.com>
+Date: Sat, 5 Dec 2026 12:19:19 +0100
+Subject: [PATCH] Tesla Model S HW3: report following distance knob position
+
+The knob on the cruise stalk is an absolute selector. Report its position
+in cruiseState.distanceSetting so openpilot can map it to a driving
+personality.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ opendbc/car/car.capnp         | 1 +
+ opendbc/car/tesla/carstate.py | 5 ++++-
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/opendbc/car/car.capnp b/opendbc/car/car.capnp
+index 9ceda5c0..2bb188a5 100644
+--- a/opendbc/car/car.capnp
++++ b/opendbc/car/car.capnp
+@@ -244,6 +244,7 @@ struct CarState {
+     available @2 :Bool;
+     standstill @4 :Bool;
+     nonAdaptive @5 :Bool;
++    distanceSetting @7 :UInt8;  # position of an absolute following distance selector, starting at 1. 0 if unavailable
+ 
+     deprecated :group {
+       speedOffset @3 :Float32;
+diff --git a/opendbc/car/tesla/carstate.py b/opendbc/car/tesla/carstate.py
+index ff6c8e22..d63798db 100644
+--- a/opendbc/car/tesla/carstate.py
++++ b/opendbc/car/tesla/carstate.py
+@@ -224,7 +224,10 @@ class CarState(CarStateBase):
+     # Stock Autosteer should be off (includes FSD)
+     # ret.invalidLkasSetting = cp_ap_party.vl["DAS_settings"]["DAS_autosteerEnabled"] != 0
+ 
+-    # Buttons # ToDo: add Gap adjust button
++    # Following distance knob on the cruise stalk, it stays in the selected position. Only verified on the Model S HW3.
++    if self.CP.carFingerprint == CAR.TESLA_MODEL_S_HW3:
++      dist_rq = cp_chassis.vl["STW_ACTN_RQ"]["DTR_Dist_Rq"]  # ACC_DIST_1 to ACC_DIST_7 are 0 to 200, 255 is SNA
++      ret.cruiseState.distanceSetting = round(dist_rq * 6 / 200) + 1 if dist_rq <= 200 else 0
+ 
+     # Messages needed by carcontroller
+     self.das_control = copy.copy(cp_ap_pt.vl["DAS_control"])
+-- 
+2.43.0
+
