@@ -1,0 +1,49 @@
+From 208ccc25784953ad62a4f24704b242575802c23c Mon Sep 17 00:00:00 2001
+From: Robbe Derks <robbe.derks@gmail.com>
+Date: Mon, 28 Dec 2026 23:18:02 +0100
+Subject: [PATCH] power save: keep CAN bus 1 on for Tesla Model S HW3 ignition
+
+The Model S HW3 only has GTW_status on bus 1 and has no ignition line, so
+ignition was never detected again once the panda entered power save.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ board/sys/power_saving.h | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/board/sys/power_saving.h b/board/sys/power_saving.h
+index c1b097bf..550e4ceb 100644
+--- a/board/sys/power_saving.h
++++ b/board/sys/power_saving.h
+@@ -17,7 +17,11 @@ void enable_can_transceivers(bool enabled) {
+   // Leave main CAN always on for CAN-based ignition detection
+   uint8_t main_bus = (harness.status == HARNESS_STATUS_FLIPPED) ? 3U : 1U;
+   for(uint8_t i=1U; i<=4U; i++){
+-    current_board->enable_can_transceiver(i, (i == main_bus) || enabled);
++    // Bus 1 also stays on: the Tesla Model S HW3 only has its ignition message (GTW_status) there.
++    // Its two transceivers are left as set by the CAN mode.
++    if ((i != 2U) && (i != 4U)) {
++      current_board->enable_can_transceiver(i, (i == main_bus) || enabled);
++    }
+   }
+ }
+ 
+@@ -32,7 +36,6 @@ void set_power_save_state(bool enable) {
+       } else {
+         llcan_irq_disable(cans[2]);
+       }
+-      llcan_irq_disable(cans[1]);
+     } else {
+       print("disable power savings\n");
+ 
+@@ -41,7 +44,6 @@ void set_power_save_state(bool enable) {
+       } else {
+         llcan_irq_enable(cans[2]);
+       }
+-      llcan_irq_enable(cans[1]);
+     }
+ 
+     enable_can_transceivers(!enable);
+-- 
+2.43.0
+
